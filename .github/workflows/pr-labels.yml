@@ -1,0 +1,48 @@
+name: PR labels
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  # Sets one size label from lines added + deleted.
+  size:
+    if: github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const changed = pr.additions + pr.deletions;
+            const sizes = [
+              ['size: XS', 10],
+              ['size: S', 100],
+              ['size: M', 500],
+              ['size: L', 1000],
+              ['size: XL', Infinity],
+            ];
+            const target = sizes.find(([, max]) => changed < max)[0];
+            const current = pr.labels.map((l) => l.name);
+            for (const name of current.filter((n) => n.startsWith('size: ') && n !== target)) {
+              await github.rest.issues.removeLabel({ ...context.repo, issue_number: pr.number, name });
+            }
+            if (!current.includes(target)) {
+              await github.rest.issues.addLabels({ ...context.repo, issue_number: pr.number, labels: [target] });
+            }
+            core.info(`${changed} lines changed -> ${target}`);
+
+  # Fails while the PR has the do-not-merge label.
+  # Make "PR labels / do-not-merge" a required status check to block merging.
+  do-not-merge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for do-not-merge label
+        if: contains(github.event.pull_request.labels.*.name, 'do-not-merge')
+        run: |
+          echo "::error::Remove the do-not-merge label before merging."
+          exit 1
