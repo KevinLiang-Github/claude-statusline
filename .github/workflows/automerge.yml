@@ -1,0 +1,118 @@
+name: Auto-merge after approval
+
+# Add the "automerge-after-approval" label to a PR. Once a person approves the latest commit,
+# GitHub auto-merge is switched on and the PR merges (merge commit) as soon as required checks pass.
+# Removing the label, requesting changes, marking it draft or pushing commits that are not yet
+# approved switches auto-merge off again. Every switch is posted as a PR comment.
+#
+# Needs:
+# - Repo setting "Allow auto-merge" (Settings > General > Pull Requests).
+# - Secret AUTOMERGE_TOKEN: a PAT with Contents and Pull requests read/write on this repo.
+#   A PAT is required because merges made with GITHUB_TOKEN do not trigger push workflows,
+#   so deploys on push would silently not run.
+#
+# Bot approvals (for example github-actions[bot]) never count. PRs from forks are ignored.
+# No step checks out the PR's code.
+
+on:
+  pull_request:
+    types: [labeled, unlabeled, synchronize, ready_for_review, converted_to_draft]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+env:
+  LABEL: automerge-after-approval
+  # Base branches auto-merge may merge into. Leave out branches that deploy to production.
+  ALLOWED_BASES: "develop prelive main master"
+
+jobs:
+  automerge:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (contains(github.event.pull_request.labels.*.name, 'automerge-after-approval') ||
+      (github.event.action == 'unlabeled' && github.event.label.name == 'automerge-after-approval'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v9
+        env:
+          AUTOMERGE_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const number = context.payload.pull_request.number;
+            const allowed = process.env.ALLOWED_BASES.split(/\s+/).filter(Boolean);
+            const pat = process.env.AUTOMERGE_TOKEN ? getOctokit(process.env.AUTOMERGE_TOKEN) : null;
+
+            // Re-read the PR so labels, head commit, draft and auto-merge state are current.
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            const labels = pr.labels.map((l) => l.name);
+            const comment = (body) => github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+            const fail = async (msg) => { await comment(msg); core.setFailed(msg); };
+
+            async function switchOff(reason) {
+              if (!pr.auto_merge) { core.info(`Auto-merge is off (${reason}).`); return; }
+              await (pat ?? github).graphql(
+                'mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }',
+                { id: pr.node_id });
+              await comment(`Auto-merge switched off: ${reason}.`);
+            }
+
+            if (pr.state !== 'open') return;
+            if (!labels.includes(process.env.LABEL)) return switchOff('the automerge-after-approval label was removed');
+            if (pr.draft) return switchOff('the PR is a draft');
+            if (labels.includes('do-not-merge')) return switchOff('the PR has the do-not-merge label');
+            if (!allowed.includes(pr.base.ref)) {
+              return fail(`Auto-merge is not allowed into \`${pr.base.ref}\` (allowed: ${allowed.join(', ')}). Merge this PR by hand.`);
+            }
+
+            // Latest decisive review per human reviewer.
+            const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: number });
+            const latest = new Map();
+            for (const r of reviews) {
+              if (!r.user || r.user.type === 'Bot') continue;
+              if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
+              latest.set(r.user.login, r);
+            }
+            const decisions = [...latest.values()];
+            if (decisions.some((r) => r.state === 'CHANGES_REQUESTED')) return switchOff('changes were requested');
+
+            const approvals = decisions.filter((r) => r.state === 'APPROVED' && r.commit_id === pr.head.sha);
+            if (approvals.length === 0) {
+              return pr.auto_merge
+                ? switchOff('new commits need a fresh approval')
+                : core.info('Waiting for a person to approve the latest commit.');
+            }
+            if (pr.auto_merge) { core.info('Auto-merge is already on.'); return; }
+
+            if (!pat) {
+              return fail('Approved, but the AUTOMERGE_TOKEN secret is not set, so auto-merge cannot be switched on. Merge this PR by hand.');
+            }
+
+            const approvers = approvals.map((r) => r.user.login).join(', ');
+            try {
+              await pat.graphql(
+                'mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: MERGE}) { clientMutationId } }',
+                { id: pr.node_id });
+              await comment(`Approved by ${approvers}. Auto-merge is on - this PR merges as soon as required checks pass.`);
+            } catch (e) {
+              // Nothing left to wait for: GitHub refuses auto-merge, so merge now.
+              if (/clean status/i.test(e.message)) {
+                try {
+                  await pat.rest.pulls.merge({ owner, repo, pull_number: number, merge_method: 'merge' });
+                  await comment(`Approved by ${approvers} with all checks passed. Merged.`);
+                } catch (m) {
+                  await fail(`Approved, but the merge failed: ${m.message}. Merge this PR by hand.`);
+                }
+              } else {
+                await fail(`Approved, but auto-merge could not be switched on: ${e.message}. Merge this PR by hand.`);
+              }
+            }
